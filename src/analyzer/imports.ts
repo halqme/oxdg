@@ -188,12 +188,12 @@ function scanDependencyNode(
   }
 }
 
-function canUseLazyParser(): boolean {
-  return (
-    OxcParser.rawTransferSupported() &&
-    typeof experimentalParser.experimentalGetLazyVisitor === "function"
-  );
-}
+const LAZY_PARSER_SUPPORTED =
+  OxcParser.rawTransferSupported() &&
+  typeof experimentalParser.experimentalGetLazyVisitor === "function";
+
+const EXPORT_DEFAULT_FROM_TEST = /\bexport\s+(?:default|[A-Za-z_$][\w$]*)\s+from\s*['"]/;
+const EXPORT_DEFAULT_FROM_REPLACE = /\bexport\s+([A-Za-z_$][\w$]*)\s+from\s*(['"])([^'"]*)\2/g;
 
 /**
  * Oxc rejects the export-default-from proposal (`export v from "mod"` /
@@ -201,12 +201,12 @@ function canUseLazyParser(): boolean {
  * the module specifier and sibling imports are still extracted.
  */
 function recoverExportDefaultFrom(source: string): string {
-  if (!/\bexport\s+(?:default|[A-Za-z_$][\w$]*)\s+from\s*['"]/.test(source)) {
+  if (!source.includes("export") || !EXPORT_DEFAULT_FROM_TEST.test(source)) {
     return source;
   }
 
   return source.replace(
-    /\bexport\s+([A-Za-z_$][\w$]*)\s+from\s*(['"])([^'"]*)\2/g,
+    EXPORT_DEFAULT_FROM_REPLACE,
     (_match, name: string, quote: string, specifier: string) =>
       `export { default as ${name} } from ${quote}${specifier}${quote}`,
   );
@@ -223,7 +223,7 @@ function parseSource(
     ...(language ? { lang: language } : {}),
   };
 
-  if (!canUseLazyParser()) {
+  if (!LAZY_PARSER_SUPPORTED) {
     return { result: OxcParser.parseSync(filePath, source, options), lazy: false };
   }
 

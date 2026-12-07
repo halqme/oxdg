@@ -30,8 +30,17 @@ export interface ExcludeMatcherOptions {
   explicitRoots?: readonly string[];
 }
 
+const GIT_SEGMENT = `${sep}.git${sep}`;
+const GIT_SUFFIX = `${sep}.git`;
+const GIT_PREFIX = `.git${sep}`;
+
 export function isGitPath(filePath: string): boolean {
-  return filePath.split(sep).includes(".git");
+  return (
+    filePath.includes(GIT_SEGMENT) ||
+    filePath.endsWith(GIT_SUFFIX) ||
+    filePath === ".git" ||
+    filePath.startsWith(GIT_PREFIX)
+  );
 }
 
 function toPosix(path: string): string {

@@ -5,8 +5,10 @@ export interface NpmPackageModule {
   absolutePath: string;
 }
 
+const NODE_MODULES_PATTERN = /(?:^|[\\/])node_modules(?:[\\/]|$)/;
+
 export function isNodeModulesPath(filePath: string): boolean {
-  return filePath.replaceAll("\\", "/").split("/").includes("node_modules");
+  return NODE_MODULES_PATTERN.test(filePath);
 }
 
 export function npmPackageFromPath(filePath: string): NpmPackageModule | undefined {

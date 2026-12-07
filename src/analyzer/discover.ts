@@ -41,7 +41,6 @@ async function addDirectoryFiles(
   files: Set<string>,
 ): Promise<void> {
   const entries = await readdir(directory, { withFileTypes: true });
-  entries.sort((left, right) => compareStrings(left.name, right.name));
 
   const gitignoreEntry = entries.find((entry) => entry.isFile() && entry.name === ".gitignore");
   if (gitignoreEntry) {
@@ -52,29 +51,33 @@ async function addDirectoryFiles(
     exclude.registerNoGitignore(directory);
   }
 
+  const tasks: Promise<void>[] = [];
+
   for (const entry of entries) {
     if (entry.name === ".git" || entry.name === "node_modules") {
       continue;
     }
 
-    const entryPath = join(directory, entry.name);
+    if (entry.isFile()) {
+      if (isSupportedFile(entry.name, extensions)) {
+        // `directory` is already canonical and `entry` is a regular file (not a symlink),
+        // so `join(directory, entry.name)` is already the canonical path.
+        const entryPath = join(directory, entry.name);
+        if (!exclude(entryPath)) {
+          files.add(entryPath);
+        }
+      }
+      continue;
+    }
+
     if (entry.isDirectory()) {
+      const entryPath = join(directory, entry.name);
       // Prune excluded directories early so gitignore / --exclude patterns like
       // `dist/` do not pay for walking ignored trees.
       if (exclude(entryPath)) {
         continue;
       }
-      await addDirectoryFiles(entryPath, extensions, exclude, files);
-      continue;
-    }
-
-    if (entry.isFile()) {
-      if (isSupportedFile(entryPath, extensions)) {
-        const resolvedPath = await realpath(entryPath);
-        if (!exclude(resolvedPath)) {
-          files.add(resolvedPath);
-        }
-      }
+      tasks.push(addDirectoryFiles(entryPath, extensions, exclude, files));
       continue;
     }
 
@@ -82,13 +85,22 @@ async function addDirectoryFiles(
       continue;
     }
 
-    const target = await stat(entryPath);
-    if (target.isFile() && isSupportedFile(entryPath, extensions)) {
-      const resolvedPath = await realpath(entryPath);
-      if (!isNodeModulesPath(resolvedPath) && !exclude(resolvedPath)) {
-        files.add(resolvedPath);
-      }
-    }
+    const entryPath = join(directory, entry.name);
+    tasks.push(
+      (async () => {
+        const target = await stat(entryPath);
+        if (target.isFile() && isSupportedFile(entryPath, extensions)) {
+          const resolvedPath = await realpath(entryPath);
+          if (!isNodeModulesPath(resolvedPath) && !exclude(resolvedPath)) {
+            files.add(resolvedPath);
+          }
+        }
+      })(),
+    );
+  }
+
+  if (tasks.length > 0) {
+    await Promise.all(tasks);
   }
 }
 
@@ -126,7 +138,7 @@ async function inspectInput(
   }
 
   if (link.isDirectory()) {
-    await addDirectoryFiles(absolutePath, extensions, exclude, files);
+    await addDirectoryFiles(await realpath(absolutePath), extensions, exclude, files);
   }
 }
 

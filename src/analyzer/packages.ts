@@ -2,7 +2,7 @@ import { readFile, readdir, realpath, stat } from "node:fs/promises";
 import { dirname, isAbsolute, join, matchesGlob, relative, resolve, sep } from "node:path";
 import { ResolverFactory } from "oxc-resolver";
 import { parse } from "yaml";
-import { analyze } from "./analyze.ts";
+import { analyzeDiscoveredFiles } from "./analyze.ts";
 import { discoverFiles, DEFAULT_EXTENSIONS } from "./discover.ts";
 import { createExcludeMatcher, resolveExplicitRoots } from "./exclude.ts";
 import { createGraphBuilder } from "../graph/graph.ts";
@@ -60,27 +60,34 @@ async function discoverPackages(
     const path = relative(root, directory).split(sep).join("/") || ".";
     const matches = (pattern: string) =>
       matchesGlob(path, pattern.replace(/^\.\//, "").replace(/\/$/, ""));
-    if (negatives.some(matches)) {
-      excludedDirectories.push(await realpath(directory));
+    const isNegative = negatives.some(matches);
+    if (isNegative) {
+      excludedDirectories.push(directory);
     }
-    if (positives.some(matches) && !negatives.some(matches)) {
+    if (!isNegative && positives.some(matches)) {
       const source = await optionalFile(join(directory, "package.json"));
       if (source) {
         const { name } = JSON.parse(source);
         if (typeof name !== "string" || !name)
           throw new Error(`Workspace package has no name: ${directory}`);
-        packages.push({ id: name, absolutePath: await realpath(directory) });
+        packages.push({ id: name, absolutePath: directory });
       }
     }
     const entries = await readdir(directory, { withFileTypes: true });
-    entries.sort((a, b) => a.name.localeCompare(b.name));
+    const subdirs: Promise<void>[] = [];
     for (const entry of entries) {
       if (entry.isDirectory() && entry.name !== "node_modules" && entry.name !== ".git") {
-        await visit(join(directory, entry.name));
+        subdirs.push(visit(join(directory, entry.name)));
       }
+    }
+    if (subdirs.length > 0) {
+      await Promise.all(subdirs);
     }
   }
   await visit(root);
+  packages.sort((a, b) =>
+    a.absolutePath < b.absolutePath ? -1 : a.absolutePath > b.absolutePath ? 1 : 0,
+  );
   const names = new Set<string>();
   for (const pkg of packages) {
     if (names.has(pkg.id)) throw new Error(`Duplicate workspace package name: ${pkg.id}`);
@@ -111,11 +118,35 @@ export async function analyzePackages(
   const builder = createGraphBuilder(cwd);
   const explanations: DependencyExplanation[] = [];
   for (const pkg of packages) builder.addNode(pkg);
-  const ownership = [...packages].sort((a, b) => b.absolutePath.length - a.absolutePath.length);
-  const owner = (path: string) => ownership.find((pkg) => contains(pkg.absolutePath, path));
+  const packageByDir = new Map<string, WorkspacePackage>();
+  for (const pkg of packages) {
+    packageByDir.set(pkg.absolutePath, pkg);
+  }
+  const ownerCache = new Map<string, WorkspacePackage | null>();
+  function owner(path: string): WorkspacePackage | undefined {
+    const cached = ownerCache.get(path);
+    if (cached !== undefined) {
+      return cached ?? undefined;
+    }
+    const exact = packageByDir.get(path);
+    if (exact !== undefined) {
+      ownerCache.set(path, exact);
+      return exact;
+    }
+    const parent = dirname(path);
+    if (parent === path) {
+      ownerCache.set(path, null);
+      return undefined;
+    }
+    const parentOwner = owner(parent);
+    ownerCache.set(path, parentOwner ?? null);
+    return parentOwner;
+  }
+
+  const canonicalCwd = await realpath(cwd);
   const explicitRoots = await resolveExplicitRoots(input, cwd);
   const matchesExclude = await createExcludeMatcher({
-    rootDir: await realpath(cwd),
+    rootDir: canonicalCwd,
     explicitRoots,
     ...(options.exclude === undefined ? {} : { patterns: options.exclude }),
     ...(options.gitignore === undefined ? {} : { gitignore: options.gitignore }),
@@ -132,11 +163,18 @@ export async function analyzePackages(
         : {}),
     },
   );
+  const extensions = [
+    ...new Set(
+      (options.extensions ?? DEFAULT_EXTENSIONS).map((extension) =>
+        extension.startsWith(".") ? extension.toLowerCase() : `.${extension.toLowerCase()}`,
+      ),
+    ),
+  ];
   const files = await discoverFiles(
     packages.map((pkg) => pkg.absolutePath),
     {
       cwd,
-      extensions: options.extensions ?? DEFAULT_EXTENSIONS,
+      extensions,
       exclude: isExcluded,
     },
   );
@@ -146,7 +184,12 @@ export async function analyzePackages(
       warnings: [],
       ...(options.explain ? { explanations } : {}),
     };
-  const result = await analyze(files, options);
+  const result = await analyzeDiscoveredFiles(files, options, {
+    cwd,
+    canonicalRoot: canonicalCwd,
+    extensions,
+    isExcluded: matchesExclude,
+  });
   const evidenceByReference = new Map<string, DependencyExplanation[]>();
   if (options.explain) {
     for (const item of result.explanations ?? []) {
@@ -156,17 +199,12 @@ export async function analyzePackages(
       evidenceByReference.set(key, existing);
     }
   }
-  const resolvedWarnings = new Set<string>();
+  const resolvedWarningsByFile = new Map<string, Set<string>>();
+  const packageHasExports = new Map<string, boolean>();
+  const resolvedRealpaths = new Map<string, string>();
   const esm = new ResolverFactory({
     builtinModules: true,
-    extensions: [
-      "",
-      ...new Set(
-        [...(options.extensions ?? DEFAULT_EXTENSIONS), ".json"].map((extension) =>
-          extension.startsWith(".") ? extension.toLowerCase() : `.${extension.toLowerCase()}`,
-        ),
-      ),
-    ],
+    extensions: ["", ...new Set([...extensions, ".json"])],
     conditionNames: ["node", "import"],
     symlinks: false,
     extensionAlias: {
@@ -208,20 +246,35 @@ export async function analyzePackages(
           edge.specifier,
         );
         if (!resolution.path) {
-          const manifest = JSON.parse(
-            await readFile(join(pkg.absolutePath, "package.json"), "utf8"),
-          );
-          if (manifest.exports === undefined) {
+          let hasExports = packageHasExports.get(pkg.absolutePath);
+          if (hasExports === undefined) {
+            const manifest = JSON.parse(
+              await readFile(join(pkg.absolutePath, "package.json"), "utf8"),
+            );
+            hasExports = manifest.exports !== undefined;
+            packageHasExports.set(pkg.absolutePath, hasExports);
+          }
+          if (!hasExports) {
             const subpath = edge.specifier.slice(pkg.id.length);
             resolution = factory.resolveFileSync(source.absolutePath, pkg.absolutePath + subpath);
           }
         }
         if (resolution.path) {
-          const path = await realpath(resolution.path);
+          let path = resolvedRealpaths.get(resolution.path);
+          if (path === undefined) {
+            path = await realpath(resolution.path);
+            resolvedRealpaths.set(resolution.path, path);
+          }
           if (!isExcluded(path)) {
             to = owner(path)?.id;
-            if (to)
-              resolvedWarnings.add(`${source.absolutePath}\0${JSON.stringify(edge.specifier)}`);
+            if (to) {
+              let specifiers = resolvedWarningsByFile.get(source.absolutePath);
+              if (specifiers === undefined) {
+                specifiers = new Set();
+                resolvedWarningsByFile.set(source.absolutePath, specifiers);
+              }
+              specifiers.add(JSON.stringify(edge.specifier));
+            }
           } else continue;
         }
       }
@@ -248,17 +301,23 @@ export async function analyzePackages(
   return {
     graph: builder.build(),
     ...(options.explain ? { explanations } : {}),
-    warnings: result.warnings.filter(
-      (warning) =>
-        !(warning.file && isExcluded(warning.file)) &&
-        (warning.code !== "unresolved-import" ||
-          ![...resolvedWarnings].some((key) => {
-            const [file, specifier] = key.split("\0");
-            return (
-              warning.file === file &&
-              warning.message.startsWith(`Unable to resolve ${specifier} from `)
-            );
-          })),
-    ),
+    warnings: result.warnings.filter((warning) => {
+      if (warning.file && isExcluded(warning.file)) {
+        return false;
+      }
+      if (warning.code !== "unresolved-import") {
+        return true;
+      }
+      const specifiers = warning.file ? resolvedWarningsByFile.get(warning.file) : undefined;
+      if (!specifiers) {
+        return true;
+      }
+      for (const specifier of specifiers) {
+        if (warning.message.startsWith(`Unable to resolve ${specifier} from `)) {
+          return false;
+        }
+      }
+      return true;
+    }),
   };
 }
