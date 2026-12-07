@@ -6,6 +6,14 @@ The project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-07
+
+### Performance
+
+- Speed up file discovery, module resolution, and source reading by traversing directories concurrently, caching canonical paths and bare-specifier package lookups, and overlapping batched file reads with parsing and resolution.
+- Speed up circular dependency detection by restricting cycle enumeration to strongly connected components with Johnson's algorithm.
+- Avoid redundant file discovery and repeated directory lookups during workspace package analysis (`--packages`).
+
 ### Changed
 
 - Load `.gitignore` files under the analysis root by default for discovery and resolved imports. Nested files apply within their directory. Use `--no-gitignore` or `gitignore: false` to keep previously included ignored paths. Paths passed directly on the command line are still analyzed. Ignored directories are pruned during discovery, and `.gitignore` files are loaded lazily for paths that analysis actually touches.
