@@ -61,7 +61,7 @@
   "devDependencies": {
     "@dagrejs/dagre": "^3.1.4",
     "@types/bun": "^1.4.5",
-    "@types/node": "^22.20.7",
+    "@types/node": "^26.6.11",
     "commander": "^15.1.0",
     "ignore": "^7.0.17",
     "typescript": "^7.0.2",
