@@ -73,6 +73,13 @@ function stringLiteralValue(value: unknown): string | undefined {
   ) {
     return value.value;
   }
+  if (type === "TemplateLiteral") {
+    const quasis = propertyValue(value, "quasis");
+    if (Array.isArray(quasis) && quasis.length === 1) {
+      const cooked = propertyValue(propertyValue(quasis[0], "value"), "cooked");
+      return typeof cooked === "string" ? cooked : undefined;
+    }
+  }
   return undefined;
 }
 
@@ -113,6 +120,38 @@ function addCallReference(
   addDynamicWarning(warnings, filePath, kind);
 }
 
+/**
+ * Records `import`/`export … from` statements that Oxc leaves out of its module record.
+ * The lazy AST names some nodes differently from the standard one: `ExportFromDeclaration` is an
+ * `ExportNamedDeclaration` with a source, and `TSExternalModuleDeclaration` is a
+ * `TSModuleDeclaration` with a string name.
+ */
+function addStatementReference(references: LocatedReference[], statement: unknown): void {
+  const type = nodeType(statement);
+  const isImport = type === "ImportDeclaration";
+  if (
+    !isImport &&
+    type !== "ExportNamedDeclaration" &&
+    type !== "ExportFromDeclaration" &&
+    type !== "ExportAllDeclaration"
+  ) {
+    return;
+  }
+  const specifier = stringLiteralValue(propertyValue(statement, "source"));
+  const start = propertyValue(statement, "start");
+  if (specifier === undefined || typeof start !== "number") {
+    return;
+  }
+  const kindProperty = isImport ? "importKind" : "exportKind";
+  const entries = propertyValue(statement, "specifiers");
+  const typeOnly =
+    propertyValue(statement, kindProperty) === "type" ||
+    (Array.isArray(entries) &&
+      entries.length > 0 &&
+      entries.every((entry) => propertyValue(entry, kindProperty) === "type"));
+  addReference(references, start, specifier, isImport ? "import" : "re-export", typeOnly);
+}
+
 function scanDependencyNode(
   node: unknown,
   references: LocatedReference[],
@@ -130,6 +169,41 @@ function scanDependencyNode(
       addReference(references, start, source, "dynamic-import", false);
     } else {
       addDynamicWarning(warnings, filePath, "dynamic import");
+    }
+    return;
+  }
+
+  if (type === "TSImportType") {
+    const source = stringLiteralValue(propertyValue(node, "source"));
+    const start = propertyValue(node, "start");
+    // A non-literal argument is a syntax error that Oxc reports and recovers as an empty string.
+    if (source && typeof start === "number") {
+      addReference(references, start, source, "import", true);
+    }
+    return;
+  }
+
+  if (type === "ExportNamedDeclaration" || type === "ExportFromDeclaration") {
+    // The module record covers every re-export except those without specifiers. Statements inside
+    // `declare module` are handled by their enclosing declaration.
+    const specifiers = propertyValue(node, "specifiers");
+    const start = propertyValue(node, "start");
+    if (
+      Array.isArray(specifiers) &&
+      specifiers.length === 0 &&
+      !references.some((item) => item.start === start && item.reference.kind === "re-export")
+    ) {
+      addStatementReference(references, node);
+    }
+    return;
+  }
+
+  if (type === "TSModuleDeclaration" || type === "TSExternalModuleDeclaration") {
+    const statements = propertyValue(propertyValue(node, "body"), "body");
+    if (stringLiteralValue(propertyValue(node, "id")) !== undefined && Array.isArray(statements)) {
+      for (const statement of statements) {
+        addStatementReference(references, statement);
+      }
     }
     return;
   }
@@ -191,6 +265,34 @@ function scanDependencyNode(
 const LAZY_PARSER_SUPPORTED =
   OxcParser.rawTransferSupported() &&
   typeof experimentalParser.experimentalGetLazyVisitor === "function";
+
+/**
+ * Syntax whose dependencies are missing from Oxc's module record: import types, `export {} from`,
+ * and `declare module "name"` bodies. False positives only cost an AST scan.
+ */
+const AST_ONLY_DEPENDENCY_TEST =
+  /\bimport\s*(?:\(|\/[*/])|\bexport\s*(?:type\s*)?\{\s*\}\s*from\b|\bmodule\s*["']/;
+
+/**
+ * Records `/// <reference path="…" />` directives, which are valid only before the first
+ * statement. TypeScript resolves the path against the file even without a leading `./`.
+ */
+function addReferenceDirectives(references: LocatedReference[], source: string): void {
+  if (!source.includes("<reference")) {
+    return;
+  }
+  const leadingTrivia = /\s+|#!.*|\/\/.*|\/\*[\s\S]*?\*\//y;
+  for (let match = leadingTrivia.exec(source); match; match = leadingTrivia.exec(source)) {
+    const directive = /^\/\/\/\s*<reference\s[^>]*?\bpath\s*=\s*(?:"([^"]+)"|'([^']+)')/.exec(
+      match[0],
+    );
+    const path = directive?.[1] ?? directive?.[2];
+    if (path !== undefined) {
+      const specifier = /^(?:\.{0,2}[\\/]|[a-z]:)/i.test(path) ? path : `./${path}`;
+      addReference(references, match.index, specifier, "import", true);
+    }
+  }
+}
 
 const EXPORT_DEFAULT_FROM_TEST = /\bexport\s+(?:default|[A-Za-z_$][\w$]*)\s+from\s*['"]/;
 const EXPORT_DEFAULT_FROM_REPLACE = /\bexport\s+([A-Za-z_$][\w$]*)\s+from\s*(['"])([^'"]*)\2/g;
@@ -256,6 +358,15 @@ function scanLazyAst(
       TSImportEqualsDeclaration(node) {
         scanDependencyNode(node, references, warnings, filePath);
       },
+      TSImportType(node) {
+        scanDependencyNode(node, references, warnings, filePath);
+      },
+      TSExternalModuleDeclaration(node) {
+        scanDependencyNode(node, references, warnings, filePath);
+      },
+      ExportFromDeclaration(node) {
+        scanDependencyNode(node, references, warnings, filePath);
+      },
     }),
   );
 }
@@ -278,6 +389,8 @@ function extractSourceImports(
       file: filePath,
       message: error.message,
     }));
+
+    addReferenceDirectives(references, parseableSource);
 
     for (const statement of module.staticImports) {
       const typeOnly =
@@ -312,7 +425,8 @@ function extractSourceImports(
       errors.length > 0 ||
       module.dynamicImports.length > 0 ||
       parseableSource.includes("require") ||
-      parseableSource.includes("\\u");
+      parseableSource.includes("\\u") ||
+      AST_ONLY_DEPENDENCY_TEST.test(parseableSource);
 
     if (needsAstScan) {
       if (lazy) {

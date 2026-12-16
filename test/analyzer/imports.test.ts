@@ -1,6 +1,29 @@
 import { spawnSync } from "node:child_process";
 import { describe, expect, test } from "bun:test";
 import { extractImports } from "../../src/analyzer/imports.ts";
+import type { ImportExtractionResult } from "../../src/plugin/types.ts";
+
+// Bun uses Oxc's standard AST and Node its lazy AST, so AST-based extraction needs both.
+function extractUnder(runtime: string, source: string, filePath: string): ImportExtractionResult {
+  if (runtime === "Bun") {
+    return extractImports(source, filePath, true);
+  }
+  const child = spawnSync(
+    "node",
+    [
+      "--experimental-strip-types",
+      "--input-type=module",
+      "-e",
+      `import { extractImports } from ${JSON.stringify(import.meta.resolve("../../src/analyzer/imports.ts"))};
+console.log(JSON.stringify(extractImports(${JSON.stringify(source)}, ${JSON.stringify(filePath)}, true)));`,
+    ],
+    { encoding: "utf8" },
+  );
+  expect(child.error).toBeUndefined();
+  expect(child.stderr).not.toContain("Error");
+  expect(child.status).toBe(0);
+  return JSON.parse(child.stdout);
+}
 
 describe("dependency extraction", () => {
   test("captures only line numbers when requested, including Unicode prefixes", () => {
@@ -100,31 +123,109 @@ describe("dependency extraction", () => {
       "import alias = Namespace.value;",
       'require("./last");',
     ].join("\n");
-    let result;
-    if (runtime === "Node") {
-      const child = spawnSync(
-        "node",
-        [
-          "--experimental-strip-types",
-          "--input-type=module",
-          "-e",
-          `import { extractImports } from ${JSON.stringify(import.meta.resolve("../../src/analyzer/imports.ts"))};
-console.log(JSON.stringify(extractImports(${JSON.stringify(source)}, "sample.ts", true)));`,
-        ],
-        { encoding: "utf8" },
-      );
-      expect(child.error).toBeUndefined();
-      expect(child.status).toBe(0);
-      result = JSON.parse(child.stdout);
-    } else {
-      result = extractImports(source, "sample.ts", true);
-    }
+    const result = extractUnder(runtime, source, "sample.ts");
     expect(result).toEqual({
       imports: [
         { specifier: "./first", kind: "import", typeOnly: false, location: { line: 1 } },
         { specifier: "./types", kind: "require", typeOnly: true, location: { line: 2 } },
         { specifier: "./value", kind: "require", typeOnly: false, location: { line: 3 } },
         { specifier: "./last", kind: "require", typeOnly: false, location: { line: 5 } },
+      ],
+      warnings: [],
+    });
+  });
+
+  test.each(["Bun", "Node"])("extracts import types as type-only under %s", (runtime) => {
+    const source = [
+      'type A = import("./a").X;',
+      'type B = typeof import("./b");',
+      'declare const c: import("./c", { with: { "resolution-mode": "import" } }).X<import("./d").Y>;',
+      'namespace N { export type E = import("./e").X; }',
+    ].join("\n");
+
+    expect(extractUnder(runtime, source, "sample.ts")).toEqual({
+      imports: [
+        { specifier: "./a", kind: "import", typeOnly: true, location: { line: 1 } },
+        { specifier: "./b", kind: "import", typeOnly: true, location: { line: 2 } },
+        { specifier: "./c", kind: "import", typeOnly: true, location: { line: 3 } },
+        { specifier: "./d", kind: "import", typeOnly: true, location: { line: 3 } },
+        { specifier: "./e", kind: "import", typeOnly: true, location: { line: 4 } },
+      ],
+      warnings: [],
+    });
+  });
+
+  test.each(["Bun", "Node"])("extracts re-exports without specifiers once under %s", (runtime) => {
+    const source = [
+      'export {} from "./a";',
+      'export type {} from "./b";',
+      'export { c } from "./c";',
+      "export {};",
+    ].join("\n");
+
+    expect(extractUnder(runtime, source, "sample.ts")).toEqual({
+      imports: [
+        { specifier: "./a", kind: "re-export", typeOnly: false, location: { line: 1 } },
+        { specifier: "./b", kind: "re-export", typeOnly: true, location: { line: 2 } },
+        { specifier: "./c", kind: "re-export", typeOnly: false, location: { line: 3 } },
+      ],
+      warnings: [],
+    });
+  });
+
+  test.each(["Bun", "Node"])("extracts imports inside declare module under %s", (runtime) => {
+    const source = [
+      'declare module "*.vue" {',
+      '  import type { A } from "a";',
+      '  import b, { type B } from "b";',
+      '  export * from "c";',
+      '  export { type D } from "d";',
+      '  export {} from "e";',
+      '  import f = require("f");',
+      "}",
+    ].join("\n");
+
+    expect(extractUnder(runtime, source, "shims.d.ts")).toEqual({
+      imports: [
+        { specifier: "a", kind: "import", typeOnly: true, location: { line: 2 } },
+        { specifier: "b", kind: "import", typeOnly: false, location: { line: 3 } },
+        { specifier: "c", kind: "re-export", typeOnly: false, location: { line: 4 } },
+        { specifier: "d", kind: "re-export", typeOnly: true, location: { line: 5 } },
+        { specifier: "e", kind: "re-export", typeOnly: false, location: { line: 6 } },
+        { specifier: "f", kind: "require", typeOnly: false, location: { line: 7 } },
+      ],
+      warnings: [],
+    });
+  });
+
+  test.each(["Bun", "Node"])("treats constant template literals as static under %s", (runtime) => {
+    const source = ["import(`./a`);", "require(`./b`);", "import(`./${name}`);"].join("\n");
+    const result = extractUnder(runtime, source, "sample.ts");
+
+    expect(result.imports).toEqual([
+      { specifier: "./a", kind: "dynamic-import", typeOnly: false, location: { line: 1 } },
+      { specifier: "./b", kind: "require", typeOnly: false, location: { line: 2 } },
+    ]);
+    expect(result.warnings).toEqual([expect.objectContaining({ code: "dynamic-specifier" })]);
+  });
+
+  test("extracts leading reference path directives relative to the file", () => {
+    const source = [
+      "// header",
+      '/// <reference path="globals.d.ts" />',
+      "/* license */",
+      "/// <reference path='../shared.d.ts' />",
+      '/// <reference types="node" />',
+      '// <reference path="./plain-comment.d.ts" />',
+      'import "./x";',
+      '/// <reference path="./too-late.d.ts" />',
+    ].join("\n");
+
+    expect(extractImports(source, "sample.ts", true)).toEqual({
+      imports: [
+        { specifier: "./globals.d.ts", kind: "import", typeOnly: true, location: { line: 2 } },
+        { specifier: "../shared.d.ts", kind: "import", typeOnly: true, location: { line: 4 } },
+        { specifier: "./x", kind: "import", typeOnly: false, location: { line: 7 } },
       ],
       warnings: [],
     });

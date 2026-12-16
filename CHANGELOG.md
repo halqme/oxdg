@@ -6,6 +6,13 @@ The project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Record TypeScript import types such as `import("./module").Name` and `typeof import("./module")` as type-only dependencies. New edges, and new cycles through them, can appear in existing projects; type-only edges can be excluded as before.
+- Record `/// <reference path="..." />` directives as type-only dependencies.
+- Record `export {} from "./module"` and the imports and re-exports inside `declare module "name"` blocks.
+- Treat template literals without substitutions, such as ``import(`./module`)``, as static specifiers instead of warning about them.
+
 ## [0.6.1] - 2026-12-07
 
 ### Performance
