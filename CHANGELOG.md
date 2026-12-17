@@ -6,6 +6,16 @@ The project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Keep dependencies of Vue components whose `<script>` follows a `<template>` containing text such as `a < b`, a `<` inside `{{ }}`, or non-HTML markup like Pug. These were dropped without a warning. A block without a closing tag now produces a warning, and scripts after it are still analyzed.
+- Record Vue scripts loaded with `<script src="...">`.
+- Record import types in the `generic` attribute of Vue scripts as type-only dependencies.
+- Record TypeScript import types such as `import("./module").Name` and `typeof import("./module")` as type-only dependencies. New edges, and new cycles through them, can appear in existing projects; type-only edges can be excluded as before.
+- Record `/// <reference path="..." />` directives as type-only dependencies.
+- Record `export {} from "./module"` and the imports and re-exports inside `declare module "name"` blocks.
+- Treat template literals without substitutions, such as ``import(`./module`)``, as static specifiers instead of warning about them.
+
 ## [0.6.1] - 2026-12-07
 
 ### Performance

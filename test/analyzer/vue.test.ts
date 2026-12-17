@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { analyze } from "../../src/analyzer/analyze.ts";
+import { extractImports } from "../../src/analyzer/imports.ts";
 import type { DependencyEdge } from "../../src/types/graph.ts";
 import { analyzeFixture, createFixture, removeFixture } from "../fixtures.ts";
 
@@ -158,6 +159,70 @@ describe("Vue project fixture", () => {
 });
 
 describe("Vue script extraction boundaries", () => {
+  test.each([
+    ["spaced less-than in text", "<template><p>a < b, it's</p></template>"],
+    ["less-than in an interpolation", `<template><p>{{ a <b && c }} it's "</p></template>`],
+    ["tag string in an interpolation", `<template>{{ "<template>" }}</template>`],
+    ["apostrophe inside a tag", "<template><p title=it's>a</p></template>"],
+    ["self-closing nested template", "<template><template #x /></template>"],
+    ["non-HTML template", `<template lang="pug">\np(v-if="a <b") don't <template>\n</template>`],
+    ["unterminated comment", "<template><p><!-- a</p></template>"],
+  ])("extracts a script that follows a template with: %s", (_name, prefix) => {
+    const source = `${prefix}\n<script setup lang="ts">\nimport x from "./x";\n</script>`;
+    const line = source.slice(0, source.indexOf("import x")).split("\n").length;
+
+    expect(extractImports(source, "Component.vue", true)).toEqual({
+      imports: [{ specifier: "./x", kind: "import", typeOnly: false, location: { line } }],
+      warnings: [],
+    });
+  });
+
+  test("extracts import types from the generic attribute", () => {
+    const source = [
+      "<script",
+      '  setup lang="ts"',
+      `  generic="const T extends import('./a').A<string>,`,
+      `    U extends import('./b').B"`,
+      ">",
+      'import "./x";',
+      "</script>",
+    ].join("\n");
+
+    expect(extractImports(source, "Component.vue", true)).toEqual({
+      imports: [
+        { specifier: "./a", kind: "import", typeOnly: true, location: { line: 3 } },
+        { specifier: "./b", kind: "import", typeOnly: true, location: { line: 4 } },
+        { specifier: "./x", kind: "import", typeOnly: false, location: { line: 6 } },
+      ],
+      warnings: [],
+    });
+  });
+
+  test("warns about an unclosed block and still extracts later scripts", () => {
+    const result = extractImports('<template><p>\n<script>import "./x";</script>', "Component.vue");
+
+    expect(result.imports).toEqual([{ specifier: "./x", kind: "import", typeOnly: false }]);
+    expect(result.warnings).toEqual([
+      {
+        code: "parse-error",
+        file: "Component.vue",
+        message: "<template> block has no closing tag",
+      },
+    ]);
+  });
+
+  test.each([
+    '<script lang="ts" src="./logic.ts"></script>',
+    '<script src="./logic.ts" />\n<template><p /></template>',
+  ])("extracts external scripts: %s", (block) => {
+    expect(extractImports(`\n${block}`, "Component.vue", true)).toEqual({
+      imports: [
+        { specifier: "./logic.ts", kind: "import", typeOnly: false, location: { line: 2 } },
+      ],
+      warnings: [],
+    });
+  });
+
   test("extracts imports after custom blocks containing less-than characters", async () => {
     const root = await createFixture({
       "src/Component.vue": `<i18n>{"message": "a < b"}</i18n>
