@@ -54,7 +54,7 @@
     "prepare": "vp config"
   },
   "dependencies": {
-    "oxc-parser": "^0.161.0",
+    "oxc-parser": "^0.163.0",
     "oxc-resolver": "^11.25.0",
     "oxc-walker": "^1.1.1"
   },
